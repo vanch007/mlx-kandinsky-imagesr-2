@@ -1,0 +1,39 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mlx-kandinsky-imagesr-2"
+version = "0.1.0"
+description = "Pure Apple Silicon MLX port of Kandinsky ImageSR 2.0 (2x/4x super-resolution, zero PyTorch runtime)."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+authors = [{ name = "Vanch Ye" }]
+keywords = ["mlx", "apple-silicon", "super-resolution", "kandinsky", "imagesr", "diffusion"]
+dependencies = [
+    "mlx>=0.31.0",
+    "numpy>=1.26.0",
+    "pillow>=10.0.0",
+    "huggingface-hub>=0.25.0",
+    "safetensors>=0.4.0",
+    "scipy>=1.11.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0.0"]
+
+[project.urls]
+Homepage = "https://github.com/vanch007/mlx-kandinsky-imagesr-2"
+Repository = "https://github.com/vanch007/mlx-kandinsky-imagesr-2"
+Issues = "https://github.com/vanch007/mlx-kandinsky-imagesr-2/issues"
+
+[project.scripts]
+mlx-kandinsky-sr = "mlx_kandinsky_imagesr.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mlx_kandinsky_imagesr"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
