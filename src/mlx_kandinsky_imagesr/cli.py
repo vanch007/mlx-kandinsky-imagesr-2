@@ -67,7 +67,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--vae-dtype",
         choices=("auto", "fp32", "bf16"),
         default="auto",
-        help="VAE dtype ('auto' honors force_upcast=true -> fp32).",
+        help="VAE dtype ('auto' uses bf16 when --dtype bf16, else fp32).",
     )
     parser.add_argument(
         "--tile-batch-size",

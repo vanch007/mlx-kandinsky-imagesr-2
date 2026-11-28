@@ -17,11 +17,26 @@ All quantization levels are ready for direct loading (or you can pass `kandinsky
 ## Highlights
 
 - **Pure MLX Architecture (`~4.53B` params, NHWC native)**:
-  - `KandinskyImageSRBakedTransformer3DModel`: 50 visual DiT blocks (`model_dim=2560`, `ff_dim=10240`, `patch_size=(1, 2, 2)`), 3D axial RoPE (`axes_dims=(32, 48, 48)`), float32 AdaLN modulation & QK RMSNorm, and pre-baked zero-text conditioning lookup tables (`19` calibrated timesteps).
-  - FLUX-compatible 16-channel `AutoencoderKL` (`block_out_channels=(128, 256, 512, 512)`, `scaling_factor=0.3611`) with graph-bounded `fp32` residual evaluation.
+  - `KandinskyImageSRBakedTransformer3DModel`: 50 visual DiT blocks (`model_dim=2560`, `ff_dim=10240`, `patch_size=(1, 2, 2)`), custom Metal fused QKV-bias/RMSNorm/3D-RoPE/transpose kernel (`11.77 TFLOP/s` 2D `bf16` matmul fast path), float32 AdaLN modulation & QK RMSNorm, and pre-baked zero-text conditioning lookup tables (`19` calibrated timesteps).
+  - FLUX-compatible 16-channel `AutoencoderKL` (`block_out_channels=(128, 256, 512, 512)`, `scaling_factor=0.3611`), defaulting to `bf16` when `--dtype bf16` for faster encode/decode (`fp32` available via `--vae-dtype fp32`).
   - **1024px Boundary-Aware Hanning Tiling**: Replicate padding for small inputs, bicubic tile upsampling (`nn.Upsample(mode="cubic", align_corners=False)`), and seamless Hanning-window blending.
 - **On-the-Fly or Pre-Quantized `8bit` / `4bit`**: Load pre-quantized MLX checkpoints directly (`vanch007/Kandinsky-ImageSR-2.0-mlx-4bit`), or quantize upstream weights on load with `--quantize 8bit` / `--quantize 4bit`.
 - **Calibrated Creativity Control**: Supports `creativity` `0..8` at both `×2` (`0.07–0.30`, default `0.15`) and `×4` (`0.17–0.38`, default `0.244`), plus validated `one_step_t` overrides.
+
+## Same-Mac Speedup: PyTorch MPS vs Pure MLX (Apple M3 Max)
+
+Apples-to-apples benchmark on the same **Apple M3 Max (128 GB)** comparing upstream `kandinsky-image-sr` (`torch 2.15.0` MPS, `bfloat16`) against optimized Pure MLX (`mlx 0.32.5`, custom 2D Metal kernel + `bf16` VAE, `outputs/benchmark_pytorch_vs_mlx.json`):
+
+| Workload (`4×` Upscale) | PyTorch MPS (`bfloat16`) | Pure MLX (`bf16`) | Speedup | Peak GPU RAM |
+|---|---:|---:|---:|---:|
+| Model Load (Cold Start) | 6.51 s | **1.65 s** | **3.95× faster** | — |
+| Cold 1-Image CLI (`Load + 256→1024`) | 14.01 s | **7.06 s** | **1.99× faster** | 18.05 GB |
+| Portrait (`256×256 → 1024×1024`, 1 tile) | 6.90 s | **5.66 s** | **1.22× faster** | 18.08 GB vs 18.92 GB |
+| Cat (`384×256 → 1536×1024`, 2 tiles) | 14.01 s | **11.29 s** | **1.24× faster** | 18.11 GB vs 18.92 GB |
+| Typography (`584×224 → 2336×896`, 3 tiles) | 22.15 s | **17.02 s** | **1.30× faster** | 18.11 GB vs 18.92 GB |
+| Architecture (`512×320 → 2048×1280`, 6 tiles) | 42.85 s | **35.96 s** | **1.19× faster** | **18.12 GB** vs 19.45 GB |
+
+- **Quantized Memory Savings**: Pure MLX `8-bit` cuts peak GPU RAM to **`12.45–13.96 GB`**, and `4-bit` cuts it to **`10.47–10.50 GB`** (**46% less RAM** than PyTorch MPS, enabling `16 GB` Apple Silicon Macs — `PSNR 33.09 dB` / `SSIM 0.9966` for `bf16` vs PyTorch `bfloat16`).
 
 ## Golden Parity vs PyTorch / Diffusers
 
@@ -75,7 +90,7 @@ mlx-kandinsky-sr assets/samples/02_architecture_512x320.png \
   --model vanch007/Kandinsky-ImageSR-2.0-mlx-bf16 \
   --upscale-factor 4 --creativity 4
 
-# 2. Run unit & roundtrip tests (24 tests)
+# 2. Run unit & roundtrip tests (25 tests)
 pytest -v
 
 # 3. Launch local interactive Web A/B Slider Demo

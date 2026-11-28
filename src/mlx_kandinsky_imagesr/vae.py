@@ -27,7 +27,8 @@ class ResnetBlock2D(nn.Module):
         )
 
     def __call__(self, x: mx.array) -> mx.array:
-        large = x.shape[1] >= 256
+        # Only split intermediate graphs in fp32 so bf16 keeps Metal op fusion while staying memory-safe.
+        large = x.dtype == mx.float32 and x.shape[1] >= 256
         h = self.conv1(nn.silu(self.norm1(x)))
         if large:
             mx.eval(h)
@@ -111,7 +112,7 @@ class DownEncoderBlock2D(nn.Module):
         if self.downsamplers is not None:
             for downsampler in self.downsamplers:
                 x = downsampler(x)
-        if x.shape[1] >= 128:
+        if x.shape[1] >= (128 if x.dtype == mx.float32 else 512):
             mx.eval(x)
         return x
 
@@ -134,7 +135,7 @@ class UpDecoderBlock2D(nn.Module):
         if self.upsamplers is not None:
             for upsampler in self.upsamplers:
                 x = upsampler(x)
-        if x.shape[1] >= 128:
+        if x.shape[1] >= (128 if x.dtype == mx.float32 else 512):
             mx.eval(x)
         return x
 

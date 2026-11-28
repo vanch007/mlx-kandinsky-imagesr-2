@@ -13,6 +13,91 @@ from mlx_kandinsky_imagesr.config import TransformerConfig
 
 FP32_RMSNORM_EPS = float(np.finfo(np.float32).eps)
 
+_FUSED_QKV_ROPE_SOURCE = """
+uint p = thread_position_in_threadgroup.x; // 0..(HALF_D - 1)
+uint nh = threadgroup_position_in_grid.x;  // 0..(B * N * H - 1)
+uint bn = nh / H;
+uint h = nh % H;
+uint n = bn % N;
+uint b = bn / N;
+uint row_base = bn * (3 * C);
+uint h_off = h * D;
+uint d0 = p * 2;
+uint d1 = d0 + 1;
+
+float q0 = (float)qkv[row_base + h_off + d0] + (float)b_qkv[h_off + d0];
+float q1 = (float)qkv[row_base + h_off + d1] + (float)b_qkv[h_off + d1];
+float k0 = (float)qkv[row_base + C + h_off + d0] + (float)b_qkv[C + h_off + d0];
+float k1 = (float)qkv[row_base + C + h_off + d1] + (float)b_qkv[C + h_off + d1];
+float v0 = (float)qkv[row_base + 2 * C + h_off + d0] + (float)b_qkv[2 * C + h_off + d0];
+float v1 = (float)qkv[row_base + 2 * C + h_off + d1] + (float)b_qkv[2 * C + h_off + d1];
+
+threadgroup float sq_q[HALF_D];
+threadgroup float sq_k[HALF_D];
+sq_q[p] = q0 * q0 + q1 * q1;
+sq_k[p] = k0 * k0 + k1 * k1;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+for (uint stride = HALF_D / 2; stride > 0; stride >>= 1) {
+    if (p < stride) {
+        sq_q[p] += sq_q[p + stride];
+        sq_k[p] += sq_k[p + stride];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+float inv_q = rsqrt(sq_q[0] / (float)D + 1.1920929e-7f);
+float inv_k = rsqrt(sq_k[0] / (float)D + 1.1920929e-7f);
+
+q0 = q0 * inv_q * (float)qw[d0];
+q1 = q1 * inv_q * (float)qw[d1];
+k0 = k0 * inv_k * (float)kw[d0];
+k1 = k1 * inv_k * (float)kw[d1];
+
+float c = (float)cos[n * HALF_D + p];
+float s = (float)sin[n * HALF_D + p];
+
+uint out_base = ((b * H + h) * N + n) * D;
+q_out[out_base + d0] = (T)(q0 * c - q1 * s);
+q_out[out_base + d1] = (T)(q0 * s + q1 * c);
+k_out[out_base + d0] = (T)(k0 * c - k1 * s);
+k_out[out_base + d1] = (T)(k0 * s + k1 * c);
+v_out[out_base + d0] = (T)v0;
+v_out[out_base + d1] = (T)v1;
+"""
+
+_FUSED_QKV_ROPE_KERNEL = mx.fast.metal_kernel(
+    name="kandinsky_fused_qkv_bias_rmsnorm_rope_transpose",
+    input_names=["qkv", "b_qkv", "qw", "kw", "cos", "sin"],
+    output_names=["q_out", "k_out", "v_out"],
+    source=_FUSED_QKV_ROPE_SOURCE,
+)
+
+
+@mx.compile
+def _fast_adaln(x: mx.array, shift: mx.array, scale_plus_one: mx.array) -> mx.array:
+    x_f = x.astype(mx.float32)
+    return (mx.fast.layer_norm(x_f, None, None, 1e-5) * scale_plus_one + shift).astype(x.dtype)
+
+
+@mx.compile
+def _fast_res_bias(x: mx.array, gate: mx.array, y: mx.array, folded_bias: mx.array) -> mx.array:
+    return (x.astype(mx.float32) + gate * y.astype(mx.float32) + folded_bias).astype(x.dtype)
+
+
+@mx.compile
+def _fast_res(x: mx.array, gate: mx.array, y: mx.array) -> mx.array:
+    return (x.astype(mx.float32) + gate * y.astype(mx.float32)).astype(x.dtype)
+
+
+@mx.compile
+def _fast_gelu(x: mx.array) -> mx.array:
+    return nn.gelu(x)
+
+
+def _expand_batch_mod(arr: mx.array, batch: int, seq_len: int) -> mx.array:
+    if batch == 1:
+        return arr
+    return mx.repeat(arr, seq_len, axis=0)
+
 
 def _get_freqs(dim: int, max_period: float = 10000.0) -> mx.array:
     return mx.exp(-math.log(max_period) * mx.arange(0, dim, dtype=mx.float32) / float(dim))
@@ -255,10 +340,64 @@ class KandinskyImageSRBakedTransformer3DModel(nn.Module):
             self.config.patch_size,
         )
         self.time_embed_table = mx.zeros((len(self.config.baked_timesteps), self.config.time_dim), dtype=mx.float32)
+        self._fast_cache: SimpleNamespace | None = None
 
     @property
     def dtype(self) -> mx.Dtype:
         return self.visual_embeddings.in_layer.weight.dtype
+
+    def _can_use_fast_path(self) -> bool:
+        dt = self.dtype
+        if dt not in (mx.bfloat16, mx.float16):
+            return False
+        head_dim = sum(self.config.axes_dims)
+        half_dim = head_dim // 2
+        if head_dim % 2 != 0 or half_dim == 0 or (half_dim & (half_dim - 1)) != 0 or half_dim > 128:
+            return False
+        return all(
+            type(blk.self_attention.to_query) is nn.Linear
+            and type(blk.self_attention.to_key) is nn.Linear
+            and type(blk.self_attention.to_value) is nn.Linear
+            and type(blk.self_attention.out_layer) is nn.Linear
+            and type(blk.feed_forward.in_layer) is nn.Linear
+            and type(blk.feed_forward.out_layer) is nn.Linear
+            for blk in self.visual_transformer_blocks
+        )
+
+    def _get_fast_blocks(self) -> list[tuple[mx.array, ...]]:
+        dt = self.dtype
+        sig = (
+            dt,
+            tuple(id(blk.self_attention.to_query.weight) for blk in self.visual_transformer_blocks),
+            tuple(id(blk.self_attention.to_key.weight) for blk in self.visual_transformer_blocks),
+            tuple(id(blk.self_attention.to_value.weight) for blk in self.visual_transformer_blocks),
+            tuple(id(blk.self_attention.out_layer.weight) for blk in self.visual_transformer_blocks),
+            tuple(id(blk.feed_forward.in_layer.weight) for blk in self.visual_transformer_blocks),
+            tuple(id(blk.feed_forward.out_layer.weight) for blk in self.visual_transformer_blocks),
+        )
+        if self._fast_cache is not None and self._fast_cache.sig == sig:
+            return self._fast_cache.blocks
+
+        blocks_data: list[tuple[mx.array, ...]] = []
+        for blk in self.visual_transformer_blocks:
+            att = blk.self_attention
+            w_qkv = mx.concatenate([att.to_query.weight, att.to_key.weight, att.to_value.weight], axis=0)
+            b_qkv = mx.concatenate([att.to_query.bias, att.to_key.bias, att.to_value.bias], axis=0).astype(mx.float32)
+            blocks_data.append(
+                (
+                    w_qkv.T,
+                    b_qkv,
+                    att.query_norm.weight.astype(mx.float32),
+                    att.key_norm.weight.astype(mx.float32),
+                    att.out_layer.weight.T,
+                    att.out_layer.bias.astype(mx.float32),
+                    blk.feed_forward.in_layer.weight.T,
+                    blk.feed_forward.out_layer.weight.T,
+                )
+            )
+        mx.eval(blocks_data)
+        self._fast_cache = SimpleNamespace(sig=sig, blocks=blocks_data)
+        return blocks_data
 
     def _timestep_indices(self, timestep: mx.array) -> mx.array:
         requested = timestep.astype(mx.float32) / 1000.0
@@ -297,7 +436,75 @@ class KandinskyImageSRBakedTransformer3DModel(nn.Module):
             )
 
         cos, sin = self.visual_rope_embeddings(visual_shape, visual_rope_pos, scale_factor)
-        visual_embed = visual_embed.reshape(b, math.prod(visual_shape[1:]), -1)
+        seq_len = math.prod(visual_shape[1:])
+
+        if self._can_use_fast_path():
+            dt = self.dtype
+            head_dim = sum(self.config.axes_dims)
+            half_dim = head_dim // 2
+            num_heads = self.config.model_dim // head_dim
+            scale_sdpa = head_dim**-0.5
+            cos_f = cos[0].reshape(seq_len, half_dim)
+            sin_f = sin[0].reshape(seq_len, half_dim)
+            ve2 = visual_embed.reshape(b * seq_len, self.config.model_dim)
+            fast_blocks = self._get_fast_blocks()
+
+            for blk, (w_qkv_t, b_qkv, qw, kw, ow_t, ob, f1w_t, f2w_t) in zip(
+                self.visual_transformer_blocks, fast_blocks
+            ):
+                mod = blk.visual_modulation(time_embed).astype(mx.float32)
+                sa_p, _, ff_p = mx.split(mod, 3, axis=-1)
+                sh1, sc1, gt1 = mx.split(sa_p, 3, axis=-1)
+                sh2, sc2, gt2 = mx.split(ff_p, 3, axis=-1)
+                xb = blk.xattn_bias_table[timestep_indices].astype(mx.float32)
+                ob_folded = gt1 * ob + xb
+
+                h1 = _fast_adaln(
+                    ve2,
+                    _expand_batch_mod(sh1, b, seq_len),
+                    _expand_batch_mod(sc1 + 1.0, b, seq_len),
+                )
+                qkv = h1 @ w_qkv_t
+                q, k, v = _FUSED_QKV_ROPE_KERNEL(
+                    inputs=[qkv, b_qkv, qw, kw, cos_f, sin_f],
+                    template=[
+                        ("T", dt),
+                        ("H", num_heads),
+                        ("N", seq_len),
+                        ("D", head_dim),
+                        ("HALF_D", half_dim),
+                        ("C", self.config.model_dim),
+                    ],
+                    grid=(b * seq_len * num_heads * half_dim, 1, 1),
+                    threadgroup=(half_dim, 1, 1),
+                    output_shapes=[
+                        (b, num_heads, seq_len, head_dim),
+                        (b, num_heads, seq_len, head_dim),
+                        (b, num_heads, seq_len, head_dim),
+                    ],
+                    output_dtypes=[dt, dt, dt],
+                )
+                attn_out = mx.fast.scaled_dot_product_attention(q, k, v, scale=scale_sdpa)
+                out2 = attn_out.transpose(0, 2, 1, 3).reshape(b * seq_len, self.config.model_dim) @ ow_t
+                ve2 = _fast_res_bias(
+                    ve2,
+                    _expand_batch_mod(gt1, b, seq_len),
+                    out2,
+                    _expand_batch_mod(ob_folded, b, seq_len),
+                )
+
+                h2 = _fast_adaln(
+                    ve2,
+                    _expand_batch_mod(sh2, b, seq_len),
+                    _expand_batch_mod(sc2 + 1.0, b, seq_len),
+                )
+                ff = _fast_gelu(h2 @ f1w_t) @ f2w_t
+                ve2 = _fast_res(ve2, _expand_batch_mod(gt2, b, seq_len), ff)
+
+            visual_embed = ve2.reshape(*visual_shape, self.config.model_dim)
+            return self.out_layer(visual_embed, time_embed)
+
+        visual_embed = visual_embed.reshape(b, seq_len, -1)
 
         for block in self.visual_transformer_blocks:
             visual_embed = block(visual_embed, time_embed, cos, sin, timestep_indices)

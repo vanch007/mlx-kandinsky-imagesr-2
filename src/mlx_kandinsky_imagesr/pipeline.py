@@ -62,7 +62,8 @@ class KandinskyImageSRPipeline:
         """Load the pure-MLX pipeline from a local directory or Hugging Face repo id."""
         model_dir = resolve_model_dir(model_id_or_path)
         pipeline_cfg, transformer_cfg, vae_cfg = load_configs(model_dir)
-        vae = load_vae(model_dir, vae_cfg, dtype=vae_dtype)
+        resolved_vae_dtype = vae_dtype if vae_dtype is not None else (mx.bfloat16 if dtype == mx.bfloat16 else mx.float32)
+        vae = load_vae(model_dir, vae_cfg, dtype=resolved_vae_dtype)
         transformer = load_transformer(
             model_dir,
             transformer_cfg,
